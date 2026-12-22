@@ -3,13 +3,14 @@ import { access } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { chromium } from "playwright";
+import { postprocess } from "./postprocess.js";
 
 /** @import { Page } from "playwright" */
 /** @import { PageData } from "./browser.js" */
 
 /**
  * @typedef {object} PrintResult
- * @property {Buffer} pdf - PDF bytes as Chromium wrote them.
+ * @property {Buffer} pdf - PDF bytes with the document's metadata and trim boxes.
  * @property {Object<string, string>} metadata - Title, `lang` and named meta tags by lowercase name.
  * @property {PageData[]} pages - Geometry, links and artifacts of each sheet.
  */
@@ -21,7 +22,7 @@ const SCRIPT_PATH = fileURLToPath(new URL("../dist/browser.js", import.meta.url)
  *
  * Emits `loading` with the input URL, `rendered` with the number of pages and
  * `warning` with the text of each console warning, console error or uncaught
- * exception in the document.
+ * exception in the document, and of each problem found while finishing the PDF.
  */
 export default class Printer extends EventEmitter {
 	#styles;
@@ -51,7 +52,7 @@ export default class Printer extends EventEmitter {
 	}
 
 	/**
-	 * Print a document, keeping the data read from it for postprocessing.
+	 * Print a document, keeping the data read from it.
 	 *
 	 * @param {string} input - Local HTML or XHTML path, or a URL.
 	 * @returns {Promise<PrintResult>}
@@ -108,12 +109,13 @@ export default class Printer extends EventEmitter {
 		await assets.settled();
 		this.emit("rendered", data.pages.length);
 
-		const pdf = await page.pdf({
+		const printed = await page.pdf({
 			tagged: true,
 			outline: true,
 			preferCSSPageSize: true,
 			printBackground: true,
 		});
+		const pdf = await postprocess(printed, data, { warn: (message) => this.emit("warning", message) });
 		return { pdf, ...data };
 	}
 }

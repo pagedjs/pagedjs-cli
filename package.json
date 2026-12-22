@@ -24,6 +24,7 @@
     "prepack": "npm run build"
   },
   "dependencies": {
+    "@libpdf/core": "0.5.4",
     "commander": "^11.1.0",
     "playwright": "1.66.0"
   },

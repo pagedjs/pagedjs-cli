@@ -25,7 +25,7 @@ The input is a local `.html` or `.xhtml` file, or an `http:` or `https:` URL. Wi
 pagedjs-cli https://example.com/book.html > book.pdf
 ```
 
-The PDF is tagged for accessibility and has bookmarks for the document's headings. Page sizes come from the document's `@page` rules.
+The PDF is tagged for accessibility and has bookmarks for the document's headings. The command appends its own changes to the file that Chromium writes, which leaves the tags, bookmarks and links as they were. Page sizes come from the document's `@page` rules.
 
 ## Options
 
@@ -39,6 +39,26 @@ The PDF is tagged for accessibility and has bookmarks for the document's heading
 ```
 
 Both `--style` and `--additional-script` take a path or a URL. Styles are added after the document's own. Relative URLs inside a local stylesheet resolve against the document.
+
+### Metadata
+
+The document's `<title>` and `<meta>` tags fill in the PDF's properties, in both the Info dictionary and the XMP metadata:
+
+| HTML | PDF property |
+| --- | --- |
+| `<title>` | Title |
+| `<meta name="author">` | Author |
+| `<meta name="subject">` | Subject |
+| `<meta name="keywords">` | Keywords |
+| `<meta name="creator">` | Creator, the application that made the document (defaults to Chromium and Paged.js) |
+| `<meta name="producer">` | Producer, the application that made the PDF (defaults to Chromium's PDF library) |
+| `<meta name="creationDate">`, `<meta name="modDate">` | Creation and modification dates (default to the time of printing) |
+
+Dates use the ISO 8601 format, such as `2009-04-01` or `2009-04-01T10:30:00+02:00`. A time without an offset is in UTC.
+
+### Bleed
+
+Each PDF page is the size of the whole sheet, including any `bleed` from the `@page` rule. The PDF's trim box marks the finished page inside it.
 
 ### Custom handlers
 
