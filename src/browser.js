@@ -7,6 +7,13 @@ const POINTS_PER_PIXEL = 72 / 96;
 const LINK_KEY = "data-pagedjs-cli-link";
 // SVG links can use xlink:href.
 const LINKS = "a[*|href]";
+const HIDDEN = "[aria-hidden='true'], img[alt='']";
+const IMAGES = "img, svg image";
+// Elements that paint text which is not in the DOM.
+const OPAQUE = "input, textarea, select, object, embed, iframe, canvas, video";
+// Chromium leaves some graphics out of the tags even when the document labels them.
+const GRAPHICS = "canvas, svg, svg [role='img'], svg [role='image'], svg [role^='graphics-']";
+const CSS_STRINGS = /"((?:[^"\\]|\\.)*)"/g;
 
 /**
  * @typedef {object} Rect
@@ -17,15 +24,25 @@ const LINKS = "a[*|href]";
  */
 
 /**
+ * @typedef {object} Artifact
+ * @property {string} text - Text of the artifact as far as the document gives it.
+ * @property {boolean} complete - Whether `text` holds everything that paints.
+ *   Counters, list markers and the values of form fields are among what it can miss.
+ * @property {boolean} margin - Whether it is a margin box.
+ * @property {Rect[]} rects
+ */
+
+/**
  * @typedef {object} PageData
  * @property {{width: number, height: number}} media - Sheet size in points, bleed included.
  * @property {Rect} trim - Finished page inside the bleed.
  * @property {Array<{href: string, text: string, rects: Rect[]}>} links - One
  *   entry for each link that paints on the page. A link split between pages has
  *   an entry on each of them carrying its whole text.
- * @property {Array<{text: string, rects: Rect[]}>} artifacts - Margin boxes with
- *   content and content hidden from assistive technology. `text` omits counters
- *   in generated content.
+ * @property {Array<{text: string, rects: Rect[]}>} graphics - Canvases and
+ *   inline SVG drawings that the document labels.
+ * @property {Artifact[]} artifacts - Margin boxes with content and text that
+ *   the document hides from assistive technology.
  */
 
 /**
@@ -52,7 +69,8 @@ export async function render() {
 
 	await loadImages();
 	await document.fonts.ready;
-	return { metadata, pages: preview.pages.map((page) => readPage(page, linkTexts)) };
+	const imageTexts = await readImageTexts(preview.pages);
+	return { metadata, pages: preview.pages.map((page) => readPage(page, linkTexts, imageTexts)) };
 }
 
 function readMetadata() {
@@ -100,11 +118,53 @@ async function loadImages() {
 }
 
 /**
+ * Read the text that SVG images paint in margin boxes and hidden content.
+ * Chromium prints it as text, unlike the text in other images. An image from
+ * another origin cannot be read, so its text counts as unknown content.
+ *
+ * @param {HTMLElement[]} pages
+ * @returns {Promise<Map<string, string>>} Text by image URL.
+ */
+async function readImageTexts(pages) {
+	const { origin } = new URL(location.href);
+	const urls = new Set();
+	for (const page of pages) {
+		for (const image of page.querySelectorAll(IMAGES)) {
+			if (page.contentArea?.contains(image) && !image.closest(HIDDEN)) continue;
+			const url = imageURL(image);
+			if (url && (/^(data|blob):/.test(url) || new URL(url).origin === origin)) urls.add(url);
+		}
+	}
+	return new Map(await Promise.all(Array.from(urls, async (url) => [url, await readImageText(url)])));
+}
+
+async function readImageText(url) {
+	const source = await new Promise((resolve) => {
+		const request = new XMLHttpRequest();
+		request.open("GET", url);
+		// The response is null unless it is an HTML or XML document.
+		request.responseType = "document";
+		request.onload = () => resolve(request.response);
+		request.onerror = () => resolve(null);
+		request.send();
+	});
+	const root = source?.documentElement;
+	if (root?.localName !== "svg") return "";
+	return Array.from(root.querySelectorAll("text, foreignObject"), ({ textContent }) => textContent).join(" ");
+}
+
+function imageURL(image) {
+	if (image.localName === "image") return linkURL(image);
+	return image.naturalWidth ? image.currentSrc : null;
+}
+
+/**
  * @param {HTMLElement} page - A `<paged-page>`.
  * @param {Map<string, string>} linkTexts - Text from `markLinks()`.
+ * @param {Map<string, string>} imageTexts - Text from `readImageTexts()`.
  * @returns {PageData}
  */
-function readPage(page, linkTexts) {
+function readPage(page, linkTexts, imageTexts) {
 	const sheet = page.renderRoot.querySelector(".sheet");
 	const media = sheet.getBoundingClientRect();
 
@@ -133,34 +193,124 @@ function readPage(page, linkTexts) {
 		media: { width: media.width * POINTS_PER_PIXEL, height: media.height * POINTS_PER_PIXEL },
 		trim: toPoints(trim, media),
 		links,
-		artifacts: [...marginArtifacts(page, media), ...hiddenArtifacts(page, media)],
+		graphics: readGraphics(page, media),
+		artifacts: [...marginArtifacts(page, media, imageTexts), ...hiddenArtifacts(page, media, imageTexts)],
 	};
 }
 
-function* marginArtifacts(page, media) {
+function readGraphics(page, media) {
+	const labelled = new Map();
+	for (const element of page.contentArea?.querySelectorAll(GRAPHICS) ?? []) {
+		const text = graphicLabel(element);
+		if (!text || element.closest("[aria-hidden='true']")) continue;
+		// WAI-ARIA: the children of an image are presentational.
+		if (element.parentElement.closest("[role='img'], [role='image']")) continue;
+		if ([...labelled.keys()].some((outer) => outer.contains(element))) continue;
+		const rects = paintedRects([element], media);
+		if (rects.length) labelled.set(element, { text, rects });
+	}
+	return [...labelled.values()];
+}
+
+function graphicLabel(element) {
+	const title = Array.from(element.children).find((child) => child.matches("svg title"));
+	return labelText(element) || collapse(title?.textContent ?? "");
+}
+
+function* marginArtifacts(page, media, imageTexts) {
 	const boxes = page.marginBoxes ?? page.marginsArea?.marginBoxes ?? {};
 	for (const box of Object.values(boxes)) {
 		if (!box) continue;
 		const { content } = getComputedStyle(box, "::before");
-		const generated = content !== "none" && content !== "normal";
+		const generated = isGenerated(content);
 		const slotted = box.slottedNodes.filter((node) =>
 			node.nodeType === Node.ELEMENT_NODE || node.textContent.trim());
 		if (!generated && !slotted.length) continue;
 		const text = [
 			...(generated ? cssStrings(content) : []),
-			...slotted.map((node) => node.textContent),
+			...slotted.map((node) => paintedText(node, imageTexts)),
 		].join(" ");
+		const complete = (!generated || isOnlyStrings(content)) && !slotted.some((node) =>
+			node.nodeType === Node.ELEMENT_NODE && [node, ...node.querySelectorAll("*")].some(paintsUnknownText));
 		const rects = paintedRects([box], media);
-		if (rects.length) yield { text: collapse(text), rects };
+		if (rects.length) yield { text: collapse(text), complete, margin: true, rects };
 	}
 }
 
-function* hiddenArtifacts(page, media) {
-	for (const element of page.contentArea?.querySelectorAll("[aria-hidden='true']") ?? []) {
-		if (element.parentElement.closest("[aria-hidden='true']")) continue;
-		const rects = paintedRects([element], media);
-		if (rects.length) yield { text: collapse(element.textContent), rects };
+function* hiddenArtifacts(page, media, imageTexts) {
+	const unknown = [];
+	for (const element of page.contentArea?.querySelectorAll(HIDDEN) ?? []) {
+		if (element.parentElement.closest(HIDDEN)) continue;
+		const elements = [element, ...element.querySelectorAll("*")];
+		const text = collapse(paintedText(element, imageTexts));
+		const rects = text ? paintedRects(elements, media) : [];
+		if (rects.length) yield { text, complete: true, margin: false, rects };
+		for (const part of elements.filter(paintsUnknownText)) {
+			// A list marker is outside its item, in the padding of the list.
+			const boxes = isListItem(part) && part !== element ? [part, part.parentElement] : [part];
+			unknown.push({ text: "", complete: false, margin: false, rects: paintedRects(boxes, media) });
+		}
 	}
+	if (!unknown.length) return;
+
+	// Only its position identifies unknown text, which is not enough where
+	// content for readers paints unknown text too.
+	const exposed = Array.from(page.contentArea.querySelectorAll("*")).filter((element) =>
+		!element.closest(HIDDEN) && (element.matches("[inert], [inert] *") || paintsUnknownText(element)));
+	const taken = paintedRects(exposed, media);
+	for (const artifact of unknown) {
+		const { rects } = artifact;
+		if (rects.length && !rects.some((rect) => taken.some((other) => overlaps(rect, other)))) yield artifact;
+	}
+}
+
+/**
+ * @param {Node} node
+ * @param {Map<string, string>} imageTexts - Text from `readImageTexts()`.
+ * @returns {string} Text that the node paints, except where `paintsUnknownText()` holds.
+ */
+function paintedText(node, imageTexts) {
+	if (node.nodeType !== Node.ELEMENT_NODE) return node instanceof Text ? node.data : "";
+	if (node.matches("script, style")) return "";
+	if (node.matches(IMAGES)) return imageTexts.get(imageURL(node)) ?? "";
+	return [
+		...generatedStrings(node, "::before"),
+		...Array.from(node.childNodes, (child) => paintedText(child, imageTexts)),
+		...generatedStrings(node, "::after"),
+	].join("");
+}
+
+function generatedStrings(element, pseudo) {
+	const { content } = getComputedStyle(element, pseudo);
+	return isGenerated(content) ? cssStrings(content) : [];
+}
+
+/**
+ * @param {Element} element
+ * @returns {boolean} Whether the element itself can paint text that is not in the document.
+ */
+function paintsUnknownText(element) {
+	return element.matches(OPAQUE) || Boolean(element.shadowRoot) || isListItem(element) ||
+		["::before", "::after"].some((pseudo) => {
+			const { content } = getComputedStyle(element, pseudo);
+			return isGenerated(content) && !isOnlyStrings(content);
+		});
+}
+
+function isListItem(element) {
+	return getComputedStyle(element).display === "list-item";
+}
+
+function isOnlyStrings(content) {
+	return !content.replace(CSS_STRINGS, "").trim();
+}
+
+function overlaps(a, b) {
+	return a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+}
+
+function isGenerated(content) {
+	return content !== "none" && content !== "normal";
 }
 
 /**
@@ -246,7 +396,7 @@ function trackSizes(grid) {
 }
 
 function cssStrings(content) {
-	return Array.from(content.matchAll(/"((?:[^"\\]|\\.)*)"/g), ([, text]) => text.replace(/\\(.)/g, "$1"));
+	return Array.from(content.matchAll(CSS_STRINGS), ([, text]) => text.replace(/\\(.)/g, "$1"));
 }
 
 function collapse(text) {

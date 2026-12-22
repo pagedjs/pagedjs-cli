@@ -131,8 +131,8 @@ export function chromiumPDF(bytes) {
  * @param {Buffer} bytes
  * @returns {Promise<{pages: Array<{view: number[], tree: object, text: object[], links: object[]}>, outline: object[], markInfo: object}>}
  *   `tree` holds the page's tags in reading order with the text of each, and
- *   `text` holds the page's strings in painting order, with null for the tag of
- *   an untagged string.
+ *   `text` holds the page's strings in painting order, with a null `id` for each
+ *   string outside the tags.
  */
 export async function readStructure(bytes) {
 	const task = getDocument({ data: new Uint8Array(bytes), verbosity: 0 });

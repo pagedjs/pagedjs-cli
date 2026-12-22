@@ -35,6 +35,8 @@ The PDF is tagged for accessibility and has bookmarks for the document's heading
 --additional-script <script>  Add a JavaScript file before rendering (repeatable)
 -t, --timeout <ms>            Maximum time in milliseconds, from launching
                               Chromium to the finished PDF (default: 0, no limit)
+--claim-pdf-ua                Declare that the PDF conforms to PDF/UA-1, once you
+                              have checked that it does
 -h, --help                    Display help
 ```
 
@@ -59,6 +61,21 @@ Dates use the ISO 8601 format, such as `2009-04-01` or `2009-04-01T10:30:00+02:0
 ### Bleed
 
 Each PDF page is the size of the whole sheet, including any `bleed` from the `@page` rule. The PDF's trim box marks the finished page inside it.
+
+### Accessibility
+
+Chromium tags the document's headings, paragraphs, lists, tables, images and links. The command then finishes the PDF:
+
+- Backgrounds, borders, printer's marks and the generated text of margin boxes become artifacts, which assistive technology skips. So does content that the document hides with `aria-hidden="true"` or an empty `alt`, and an inline `<svg>` without a label.
+- Each link gets a description with its whole text, including the `alt` of its images, even where the link wraps or continues on the next page. An `aria-labelledby` or `aria-label` takes the place of the text.
+
+Chromium leaves some text without a tag, such as `::before` text with a counter, the value of a `<select>`, frames and `inert` content. The command warns about it with the page number and the text, and leaves it untagged, because it could be content that readers need. Text over a decorative element that has counters or form fields of its own gets the same treatment, because the command cannot tell the two apart. Text in a decorative SVG image counts as untagged too if the image comes from another origin.
+
+Chromium also leaves out an inline `<svg>` that has a `<title>` or `aria-label` but no `role="img"`, and a `<canvas>` that is blank. The command warns about these labelled graphics. Paged.js copies the document's elements into pages, which clears a canvas, so draw it in the `after` callback of `PagedConfig`.
+
+Some repeated content still reads as part of the document, because Chromium tags it: elements that a script places in a margin box, the borders and backgrounds of margin boxes, and table headers repeated on each page.
+
+`--claim-pdf-ua` adds the PDF/UA-1 identifier. The identifier is a claim that you make about the document, and the command does not validate it. Check the PDF first with a tool such as [veraPDF](https://verapdf.org), and check by hand that the reading order and the alternative text make sense. The command leaves the identifier out, with a warning, if the document has no title or language, or if it finds untagged text, labelled graphics without a tag, links without a description, or page headers and footers that are tagged as content.
 
 ### Custom handlers
 

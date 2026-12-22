@@ -15,10 +15,11 @@ const XML_ENTITIES = { "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "
  * @param {PDF} pdf - Document to change.
  * @param {Object<string, string>} source - HTML metadata by lowercase name.
  * @param {object} [options]
+ * @param {boolean} [options.claimPdfUA] - Whether to declare conformance with PDF/UA-1.
  * @param {function(string): void} [options.warn] - Receives each problem found.
  * @returns {void}
  */
-export function setMetadata(pdf, source, { warn = () => {} } = {}) {
+export function setMetadata(pdf, source, { claimPdfUA = false, warn = () => {} } = {}) {
 	const printed = pdf.getMetadata();
 	const fields = {
 		title: clean(source.title),
@@ -41,10 +42,10 @@ export function setMetadata(pdf, source, { warn = () => {} } = {}) {
 	const { title, keywords, ...rest } = fields;
 	pdf.setMetadata({ ...rest, keywords: keywords && [keywords] });
 	if (title) pdf.setTitle(title, { showInWindowTitleBar: true });
-	writeXMP(pdf, fields, printed.modificationDate);
+	writeXMP(pdf, fields, printed.modificationDate, claimPdfUA);
 }
 
-function writeXMP(pdf, fields, metadataDate) {
+function writeXMP(pdf, fields, metadataDate, claimPdfUA) {
 	const properties = [
 		["dc:format", "application/pdf"],
 		["dc:title", fields.title && languageAlternative(fields.title)],
@@ -56,6 +57,8 @@ function writeXMP(pdf, fields, metadataDate) {
 		["xmp:CreateDate", formatDate(fields.creationDate)],
 		["xmp:ModifyDate", formatDate(fields.modificationDate)],
 		["xmp:MetadataDate", formatDate(metadataDate)],
+		// ISO 14289-1 §5: the part number identifies a file that conforms to PDF/UA-1.
+		["pdfuaid:part", claimPdfUA && "1"],
 	].filter(([, value]) => value);
 
 	const packet = `<?xpacket begin="\uFEFF" id="W5M0MpCehiHzreSzNTczkc9d"?>
@@ -64,6 +67,7 @@ function writeXMP(pdf, fields, metadataDate) {
 <rdf:Description rdf:about=""
 	xmlns:dc="http://purl.org/dc/elements/1.1/"
 	xmlns:pdf="http://ns.adobe.com/pdf/1.3/"
+	xmlns:pdfuaid="http://www.aiim.org/pdfua/ns/id/"
 	xmlns:xmp="http://ns.adobe.com/xap/1.0/">
 ${properties.map(([name, value]) => `<${name}>${value}</${name}>`).join("\n")}
 </rdf:Description>

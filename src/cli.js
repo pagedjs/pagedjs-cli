@@ -12,6 +12,7 @@ program
 	.option("--style <style>", "Add a CSS stylesheet (repeatable)", collect, [])
 	.option("--additional-script <script>", "Add a JavaScript file before rendering (repeatable)", collect, [])
 	.option("-t, --timeout <ms>", "Maximum render time in milliseconds (0 disables the timeout)", timeout, 0)
+	.option("--claim-pdf-ua", "Declare that the PDF conforms to PDF/UA-1, once you have checked that it does")
 	.parse();
 
 function collect(value, previous) {
@@ -40,6 +41,7 @@ const printer = new Printer({
 	styles: options.style,
 	additionalScripts: options.additionalScript,
 	timeout: options.timeout,
+	claimPdfUA: options.claimPdfUa,
 });
 
 // PDF bytes can go to stdout, so every message goes to stderr.

@@ -10,7 +10,7 @@ import { postprocess } from "./postprocess.js";
 
 /**
  * @typedef {object} PrintResult
- * @property {Buffer} pdf - PDF bytes with the document's metadata and trim boxes.
+ * @property {Buffer} pdf - PDF bytes with the document's metadata, trim boxes, link descriptions and artifacts.
  * @property {Object<string, string>} metadata - Title, `lang` and named meta tags by lowercase name.
  * @property {PageData[]} pages - Geometry, links and artifacts of each sheet.
  */
@@ -28,6 +28,7 @@ export default class Printer extends EventEmitter {
 	#styles;
 	#additionalScripts;
 	#timeout;
+	#claimPdfUA;
 
 	/**
 	 * @param {object} [options]
@@ -35,12 +36,15 @@ export default class Printer extends EventEmitter {
 	 * @param {string[]} [options.additionalScripts] - Script paths or URLs, run before rendering.
 	 * @param {number} [options.timeout] - Milliseconds allowed from launching Chromium to the
 	 *   finished PDF. Zero disables the limit.
+	 * @param {boolean} [options.claimPdfUA] - Declare that the PDF conforms to PDF/UA-1. The caller
+	 *   is responsible for checking that it does.
 	 */
-	constructor({ styles = [], additionalScripts = [], timeout = 0 } = {}) {
+	constructor({ styles = [], additionalScripts = [], timeout = 0, claimPdfUA = false } = {}) {
 		super();
 		this.#styles = styles;
 		this.#additionalScripts = additionalScripts;
 		this.#timeout = timeout;
+		this.#claimPdfUA = claimPdfUA;
 	}
 
 	/**
@@ -115,7 +119,10 @@ export default class Printer extends EventEmitter {
 			preferCSSPageSize: true,
 			printBackground: true,
 		});
-		const pdf = await postprocess(printed, data, { warn: (message) => this.emit("warning", message) });
+		const pdf = await postprocess(printed, data, {
+			claimPdfUA: this.#claimPdfUA,
+			warn: (message) => this.emit("warning", message),
+		});
 		return { pdf, ...data };
 	}
 }
