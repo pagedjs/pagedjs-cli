@@ -12,7 +12,7 @@
     "extends": "eslint:recommended",
     "parserOptions": {
         "sourceType": "module",
-        "ecmaVersion": 2020
+        "ecmaVersion": 2022
     },
     "rules": {
         "indent": [
@@ -41,6 +41,10 @@
           { "vars": "all", "args": "none" }
         ],
         "no-mixed-spaces-and-tabs": ["error", "smart-tabs"],
-        "valid-jsdoc": ["warn"]
+        "valid-jsdoc": ["warn", {
+            "requireReturn": false,
+            "requireParamDescription": false,
+            "requireReturnDescription": false
+        }]
     }
 }

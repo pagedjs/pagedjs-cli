@@ -1,29 +1,21 @@
+import { readFile } from "node:fs/promises";
 import { nodeResolve } from "@rollup/plugin-node-resolve";
-import commonjs from "@rollup/plugin-commonjs";
-import json from "@rollup/plugin-json";
-import license from "rollup-plugin-license";
 
-const plugins = [
-	nodeResolve({
-		extensions: ['.cjs','.mjs', '.js']
-	}),
-	commonjs({
-		include: ["node_modules/**", "../../node_modules/**"]
-	}),
-	json(),
-	license({
-		banner: "@license Paged.js v<%= pkg.version %> | MIT | https://pagedjs.org",
-	})
-];
+const manifest = new URL("../package.json", import.meta.resolve("pagedjs"));
+const { version } = JSON.parse(await readFile(manifest, "utf8"));
 
-export default [
-	{
-		input: "./src/browser.js",
-		output: {
-			name: "PagedPolyfill",
-			file: "./dist/browser.js",
-			format: "umd"
-		},
-		plugins: plugins
-	}
-];
+export default {
+	input: "./src/browser.js",
+	output: {
+		name: "Paged",
+		file: "./dist/browser.js",
+		format: "iife",
+		banner: `/*! @license Paged.js v${version} | MIT | https://pagedjs.org */`,
+	},
+	plugins: [nodeResolve({ browser: true })],
+	onwarn(warning, warn) {
+		// Rollup would otherwise leave a missing dependency as an unusable global.
+		if (warning.code === "UNRESOLVED_IMPORT") throw new Error(warning.message);
+		warn(warning);
+	},
+};

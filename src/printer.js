@@ -1,423 +1,230 @@
-import EventEmitter from "events";
-import puppeteer from "puppeteer";
+import { EventEmitter } from "node:events";
+import { access } from "node:fs/promises";
+import { resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { chromium } from "playwright";
 
-import path from "path";
-import fs from "fs";
-import { mkdtemp, cp } from "fs/promises";
-import { tmpdir } from "os";
-import { join } from "node:path";
-import { fileURLToPath } from "url";
+/** @import { Page } from "playwright" */
+/** @import { PageData } from "./browser.js" */
 
-import { PDFDocument } from "pdf-lib";
-import { setTrimBoxes, setMetadata } from "./postprocesser.js";
-import { parseOutline, setOutline } from "./outline.js";
+/**
+ * @typedef {object} PrintResult
+ * @property {Buffer} pdf - PDF bytes as Chromium wrote them.
+ * @property {Object<string, string>} metadata - Title, `lang` and named meta tags by lowercase name.
+ * @property {PageData[]} pages - Geometry, links and artifacts of each sheet.
+ */
 
-const currentPath = fileURLToPath(import.meta.url);
-const dir = process.cwd();
+const SCRIPT_PATH = fileURLToPath(new URL("../dist/browser.js", import.meta.url));
 
-const scriptPath = path.resolve(path.dirname(currentPath), "../dist/browser.js");
+/**
+ * Render HTML to a tagged PDF in Chromium using Paged.js.
+ *
+ * Emits `loading` with the input URL, `rendered` with the number of pages and
+ * `warning` with the text of each console warning, console error or uncaught
+ * exception in the document.
+ */
+export default class Printer extends EventEmitter {
+	#styles;
+	#additionalScripts;
+	#timeout;
 
-class Printer extends EventEmitter {
-	constructor(options = {}) {
+	/**
+	 * @param {object} [options]
+	 * @param {string[]} [options.styles] - Stylesheet paths or URLs, added after the document's own.
+	 * @param {string[]} [options.additionalScripts] - Script paths or URLs, run before rendering.
+	 * @param {number} [options.timeout] - Milliseconds allowed from launching Chromium to the
+	 *   finished PDF. Zero disables the limit.
+	 */
+	constructor({ styles = [], additionalScripts = [], timeout = 0 } = {}) {
 		super();
-
-		this.debug = typeof options.debug !== "undefined" ? options.debug : false;
-		this.headless = options.headless !== false ? "new" : false;
-		this.allowLocal = options.allowLocal || false;
-		this.allowRemote = typeof options.allowRemote !== "undefined" ? options.allowRemote : true;
-		this.additionalScripts = options.additionalScripts || [];
-		this.allowedPaths = options.allowedPaths || [];
-		this.allowedDomains = options.allowedDomains || [];
-		this.ignoreHTTPSErrors = options.ignoreHTTPSErrors || false;
-		this.browserWSEndpoint = options.browserEndpoint;
-		this.browserArgs = options.browserArgs;
-		this.overrideDefaultBackgroundColor = options.overrideDefaultBackgroundColor || false;
-		this.timeout = options.timeout || 0;
-		this.closeAfter = typeof options.closeAfter !== "undefined" ? options.closeAfter : true;
-		this.emulateMedia = options.emulateMedia || "print";
-		this.styles = options.styles || [];
-		this.enableWarnings = options.enableWarnings || false;
-		this.disableScriptInjection = options.disableScriptInjection || false;
-		this.extraHTTPHeaders = options.extraHTTPHeaders || {};
-
-		this.pages = [];
-
-		if (this.debug) {
-			this.headless = false;
-			this.closeAfter = false;
-		}
+		this.#styles = styles;
+		this.#additionalScripts = additionalScripts;
+		this.#timeout = timeout;
 	}
 
-	async setup() {
-		let tmpDir = await mkdtemp(join(tmpdir(), "pagedjs-"));
-
-		let puppeteerOptions = {
-			headless: this.headless,
-			args: [],
-			ignoreHTTPSErrors: this.ignoreHTTPSErrors,
-			userDataDir: tmpDir
-		};
-
-		if (process.platform === "linux") {
-			cp(path.resolve(path.dirname(currentPath), "../docker-userdata"), tmpDir, { recursive: true });
-			puppeteerOptions.ignoreDefaultArgs = ["--disable-component-update"];
-		}
-
-		if (this.allowLocal) {
-			puppeteerOptions.args.push("--allow-file-access-from-files");
-		}
-
-		if (this.browserArgs) {
-			puppeteerOptions.args.push(...this.browserArgs);
-		}
-
-		if (this.browserWSEndpoint) {
-			puppeteerOptions.browserWSEndpoint = this.browserWSEndpoint;
-			this.browser = await puppeteer.connect(puppeteerOptions);
-		} else {
-			this.browser = await puppeteer.launch(puppeteerOptions);
-		}
-
-		return this.browser;
+	/**
+	 * @param {string} input - Local HTML or XHTML path, or a URL.
+	 * @returns {Promise<Buffer>} PDF bytes.
+	 */
+	async pdf(input) {
+		return (await this.print(input)).pdf;
 	}
 
-	async render(input) {
-		let resolver;
-		let rendered = new Promise(function(resolve, reject) {
-			resolver = resolve;
+	/**
+	 * Print a document, keeping the data read from it for postprocessing.
+	 *
+	 * @param {string} input - Local HTML or XHTML path, or a URL.
+	 * @returns {Promise<PrintResult>}
+	 */
+	async print(input) {
+		const url = await inputURL(input);
+		let timer;
+		const deadline = new Promise((_, reject) => {
+			if (!this.#timeout) return;
+			timer = setTimeout(() => reject(new Error(`Printing timed out after ${this.#timeout} ms`)), this.#timeout);
 		});
-
-		if (!this.browser) {
-			await this.setup();
-		}
-
+		const launch = chromium.launch({
+			timeout: this.#timeout,
+			// Containers and some Linux distributions block the sandbox's user namespaces.
+			chromiumSandbox: process.platform !== "linux",
+			args: url.protocol === "file:" ? ["--allow-file-access-from-files"] : [],
+		});
 		try {
-			const page = await this.browser.newPage();
-			page.setDefaultTimeout(this.timeout);
-
-			page.setExtraHTTPHeaders(this.extraHTTPHeaders);
-
-			await page.emulateMediaType(this.emulateMedia);
-
-			if (this.overrideDefaultBackgroundColor) {
-				page._client.send("Emulation.setDefaultBackgroundColorOverride", { color: this.overrideDefaultBackgroundColor });
-			}
-
-			let url, relativePath, html;
-			if (typeof input === "string") {
-				try {
-					new URL(input);
-					url = input;
-				} catch (error) {
-					relativePath = path.resolve(dir, input);
-
-					if (this.browserWSEndpoint) {
-						html = fs.readFileSync(relativePath, "utf-8");
-					} else {
-						url = "file://" + relativePath;
-					}
-				}
-			} else {
-				url = input.url;
-				html = input.html;
-			}
-
-			if (this.needsAllowedRules()) {
-				await page.setRequestInterception(true);
-
-				page.on("request", (request) => {
-					let uri = new URL(request.url());
-					let { host, protocol, pathname } = uri;
-					let local = protocol === "file:";
-
-					if (local && this.withinAllowedPath(pathname) === false) {
-						request.abort();
-						return;
-					}
-
-					if (local && !this.allowLocal) {
-						request.abort();
-						return;
-					}
-
-					if (host && this.isAllowedDomain(host) === false) {
-						request.abort();
-						return;
-					}
-
-					if (host && !this.allowRemote) {
-						request.abort();
-						return;
-					}
-
-					request.continue();
-				});	
-			}
-
-			if (this.disableScriptInjection) {
-				await page.evaluateOnNewDocument(() => {
-					window.PagedConfig = { auto: false };
-				});
-			}
-
-			if (html) {
-				await page.setContent(html);
-
-				if (url) {
-					await page.evaluate((url) => {
-						let base = document.querySelector("base");
-						if (!base) {
-							base = document.createElement("base");
-							document.querySelector("head").appendChild(base);
-						}
-						base.setAttribute("href", url);
-					}, url);
-				}
-
-			} else {
-				await page.goto(url);
-			}
-
-			this.content = await page.content();
-
-			if (!this.disableScriptInjection) {
-				await page.evaluate(() => {
-					window.PagedConfig = window.PagedConfig || {};
-					window.PagedConfig.auto = false;
-				});
-
-				await page.addScriptTag({
-					path: scriptPath
-				});
-			}
-
-			for (const style of this.styles) {
-				await page.addStyleTag({
-					[this.isUrl(style) ? "url" : "path"]: style
-				});
-			}
-
-			for (const script of this.additionalScripts) {
-				await page.addScriptTag({
-					[this.isUrl(script) ? "url" : "path"]: script
-				});
-			}
-
-			await page.exposeFunction("onSize", (size) => {
-				this.emit("size", size);
-			});
-
-			await page.exposeFunction("onPage", (page) => {
-
-				this.pages.push(page);
-
-				this.emit("page", page);
-			});
-
-			await page.exposeFunction("onRendered", (msg, width, height, orientation) => {
-				this.emit("rendered", msg, width, height, orientation);
-				resolver({msg, width, height, orientation});
-			});
-
-			await page.evaluate(async () => {
-				let done;
-				window.PagedPolyfill.on("page", (page) => {
-					const { id, width, height, startToken, endToken, breakAfter, breakBefore, position } = page;
-
-					const mediabox = page.element.getBoundingClientRect();
-					const cropbox = page.pagebox.getBoundingClientRect();
-
-					function getPointsValue(value) {
-						return (Math.round(CSS.px(value).to("pt").value * 100) / 100);
-					}
-
-					let boxes = {
-						media: {
-							width: getPointsValue(mediabox.width),
-							height: getPointsValue(mediabox.height),
-							x: 0,
-							y: 0
-						},
-						crop: {
-							width: getPointsValue(cropbox.width),
-							height: getPointsValue(cropbox.height),
-							x: getPointsValue(cropbox.x) - getPointsValue(mediabox.x),
-							y: getPointsValue(cropbox.y) - getPointsValue(mediabox.y)
-						}
-					};
-
-					window.onPage({ id, width, height, startToken, endToken, breakAfter, breakBefore, position, boxes });
-				});
-
-				window.PagedPolyfill.on("size", (size) => {
-					window.onSize(size);
-				});
-
-				window.PagedPolyfill.on("rendered", (flow) => {
-					let msg = "Rendering " + flow.total + " pages took " + flow.performance + " milliseconds.";
-					window.onRendered(msg, flow.width, flow.height, flow.orientation);
-				});
-
-				if (window.PagedConfig.before) {
-					await window.PagedConfig.before();
-				}
-
-				done = await window.PagedPolyfill.preview();
-
-				if (window.PagedConfig.after) {
-					await window.PagedConfig.after(done);
-				}
-			}).catch((error) => {
-				throw error;
-			});
-
-			await page.waitForNetworkIdle({
-				timeout: this.timeout
-			});
-
-			await rendered;
-
-			await page.waitForSelector(".pagedjs_pages");
-
-			return page;
-		} catch (error) {
-			this.closeAfter && this.close();
-			throw error;
+			return await Promise.race([launch.then((browser) => this.#print(browser, url)), deadline]);
+		} finally {
+			clearTimeout(timer);
+			await launch.then((browser) => browser.close(), () => {});
 		}
 	}
 
-	async pdf(input, options={}) {
-		let page = await this.render(input)
-			.catch((e) => {
-				throw e;
-			});
+	async #print(browser, url) {
+		const page = await browser.newPage();
+		// The deadline covers every step.
+		page.setDefaultTimeout(0);
+		page.on("console", (message) => {
+			if (!["warning", "error"].includes(message.type())) return;
+			const { url: source } = message.location();
+			this.emit("warning", source ? `${message.text()} (${source})` : message.text());
+		});
+		page.on("pageerror", (error) => this.emit("warning", error.message));
+		const assets = trackAssets(page);
 
-		try {
-			// Get metatags
-			const meta = await page.evaluate(() => {
-				let meta = {};
-				let title = document.querySelector("title");
-				if (title) {
-					meta.title = title.textContent.trim();
-				}
-				let lang = document.querySelector("html").getAttribute("lang");
-				if (lang) {
-					meta.lang = lang;
-				}
-				let metaTags = document.querySelectorAll("meta");
-				[...metaTags].forEach((tag) => {
-					if (tag.name) {
-						meta[tag.name] = tag.content;
-					}
-				});
-				return meta;
-			});
-
-			const outline = await parseOutline(page, options.outlineTags);
-
-			let settings = {
-				timeout: this.timeout,
-				printBackground: true,
-				displayHeaderFooter: false,
-				preferCSSPageSize: options.width ? false : true,
-				width: options.width,
-				height: options.height,
-				orientation: options.orientation,
-				margin: {
-					top: 0,
-					right: 0,
-					bottom: 0,
-					left: 0,
-				}
-			};
-
-			let pdf = await page.pdf(settings)
-				.catch((e) => {
-					throw e;
-				});
-
-			this.closeAfter && page.close();
-
-			this.emit("postprocessing");
-
-			let pdfDoc = await PDFDocument.load(pdf);
-
-			setMetadata(pdfDoc, meta);
-			setTrimBoxes(pdfDoc, this.pages);
-			setOutline(pdfDoc, outline, this.enableWarnings);
-
-			pdf = await pdfDoc.save();
-
-			return pdf;
-		} catch (error) {
-			this.closeAfter && this.close();
-			throw error;
-		}
-	}
-
-	async html(input, stayopen) {
-		let page = await this.render(input);
-
-		let content = await page.content();
-
-		if (this.closeAfter) {
-			page.close();
-			this.close();
+		await page.emulateMedia({ media: "print" });
+		await page.addInitScript(disableAutoPreview);
+		this.emit("loading", url.href);
+		const response = await page.goto(url.href);
+		if (response && !response.ok()) throw new Error(`Failed to load ${url.href}: HTTP ${response.status()}`);
+		if (await page.evaluate(() => document.contentType === "application/xhtml+xml")) await reloadAsHTML(page);
+		if (await page.evaluate(() => Boolean(customElements.get("paged-page")))) {
+			throw new Error("The document already loads Paged.js. Remove its script to print it with pagedjs-cli.");
 		}
 
-		return content;
+		await page.addScriptTag({ path: SCRIPT_PATH });
+		for (const style of this.#styles) await page.addStyleTag(resource(style));
+		for (const script of this.#additionalScripts) await page.addScriptTag(resource(script));
+
+		const data = await page.evaluate(() => window.Paged.render());
+		// Reading the pages resolves their styles, which can request more images.
+		await assets.settled();
+		this.emit("rendered", data.pages.length);
+
+		const pdf = await page.pdf({
+			tagged: true,
+			outline: true,
+			preferCSSPageSize: true,
+			printBackground: true,
+		});
+		return { pdf, ...data };
 	}
-
-	async preview(input) {
-		let page = await this.render(input);
-		this.closeAfter && this.close();
-		return page;
-	}
-
-	async close() {
-		return this.browser && this.browser.close();
-	}
-
-	needsAllowedRules() {
-		if (this.allowedPaths && this.allowedPaths.length !== 0) {
-			return true;
-		}
-		if (this.allowedDomains && this.allowedDomains.length !== 0) {
-			return true;
-		}
-	}
-
-	withinAllowedPath(pathname) {
-		if (!this.allowedPaths || this.allowedPaths.length === 0) {
-			return true;
-		}
-
-		for (let parent of this.allowedPaths) {
-			const relative = path.relative(parent, pathname);
-			if (relative && !relative.startsWith("..") && !path.isAbsolute(relative)) {
-				return true;
-			}
-		}
-
-		return false;
-	}
-
-	isAllowedDomain(domain) {
-		if (!this.allowedDomains || this.allowedDomains.length === 0) {
-			return true;
-		}
-		return this.allowedDomains.includes(domain);
-	}
-
-	isUrl(resource) {
-		try {
-			new URL(resource);
-			return true;
-		} catch {
-			return false;
-		}
-	}
-
 }
 
-export default Printer;
+/**
+ * Keep a Paged.js polyfill in the document from rendering a preview first, while
+ * leaving the document's other `PagedConfig` settings in place.
+ */
+function disableAutoPreview() {
+	let config = { auto: false };
+	Object.defineProperty(window, "PagedConfig", {
+		configurable: true,
+		get: () => config,
+		set: (value) => {
+			config = Object.assign(value ?? {}, { auto: false });
+		},
+	});
+}
+
+/**
+ * Load an XHTML document again through the HTML parser. The page components set
+ * `innerHTML` to HTML templates, which an XML document rejects.
+ *
+ * @param {Page} page
+ */
+async function reloadAsHTML(page) {
+	const [address] = page.url().split("#");
+	const body = await page.evaluate(serializeXHTML);
+	if (!body) throw new Error(`${address} is not well-formed XHTML`);
+	await page.route(
+		(url) => url.href.split("#")[0] === address,
+		(route) => route.fulfill({ body, contentType: "text/html; charset=utf-8" }),
+		{ times: 1 },
+	);
+	await page.reload();
+}
+
+async function serializeXHTML() {
+	// The loaded document can already contain changes made by its scripts.
+	const source = await new Promise((resolve, reject) => {
+		const request = new XMLHttpRequest();
+		request.open("GET", location.href);
+		request.responseType = "document";
+		request.onload = () => resolve(request.responseXML);
+		request.onerror = () => reject(new Error(`Failed to read ${location.href}`));
+		request.send();
+	});
+	if (!source) return null;
+
+	// HTML has no CDATA sections outside SVG and MathML.
+	const walker = source.createTreeWalker(source, NodeFilter.SHOW_CDATA_SECTION);
+	const sections = [];
+	while (walker.nextNode()) sections.push(walker.currentNode);
+	for (const section of sections) section.replaceWith(section.data);
+
+	const html = document.implementation.createHTMLDocument("");
+	html.documentElement.replaceWith(html.importNode(source.documentElement, true));
+	for (const element of html.querySelectorAll("*")) {
+		// The HTML parser gives xml:lang no meaning.
+		const lang = element.getAttributeNS("http://www.w3.org/XML/1998/namespace", "lang");
+		if (lang && !element.hasAttribute("lang")) element.setAttribute("lang", lang);
+	}
+	return `<!DOCTYPE html>${html.documentElement.outerHTML}`;
+}
+
+/**
+ * Follow a page's image and font requests. Playwright's `networkidle` state
+ * covers only the initial load.
+ *
+ * @param {Page} page
+ * @returns {{settled: function(): Promise<void>}} `settled()` resolves once no request is pending.
+ */
+function trackAssets(page) {
+	const pending = new Set();
+	const waiting = [];
+	function finish(request) {
+		pending.delete(request);
+		if (!pending.size) waiting.splice(0).forEach((done) => done());
+	}
+	page.on("request", (request) => {
+		if (["image", "font"].includes(request.resourceType())) pending.add(request);
+	});
+	page.on("requestfinished", finish);
+	page.on("requestfailed", finish);
+	return {
+		settled: () => pending.size ? new Promise((done) => waiting.push(done)) : Promise.resolve(),
+	};
+}
+
+/**
+ * @param {string} input
+ * @returns {URL|null} Null for a path, including a Windows path with a drive letter.
+ */
+function parseURL(input) {
+	return /^[a-z][a-z\d+.-]+:/i.test(input) && URL.canParse(input) ? new URL(input) : null;
+}
+
+async function inputURL(input) {
+	const url = parseURL(input) ?? pathToFileURL(resolve(input));
+	if (url.protocol === "file:") {
+		const path = fileURLToPath(url);
+		if (!/\.x?html$/i.test(path)) throw new Error("Input must be an HTML or XHTML file");
+		await access(path);
+	} else if (url.protocol !== "http:" && url.protocol !== "https:") {
+		throw new Error(`Unsupported input URL scheme ${url.protocol}`);
+	}
+	return url;
+}
+
+function resource(input) {
+	const url = parseURL(input);
+	if (!url) return { path: resolve(input) };
+	return url.protocol === "file:" ? { path: fileURLToPath(url) } : { url: url.href };
+}

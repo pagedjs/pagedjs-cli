@@ -6,7 +6,7 @@
   "homepage": "https://pagedjs.org",
   "repository": {
     "type": "git",
-    "url": "https://github.com/pagedjs/pagedjs.git"
+    "url": "https://github.com/pagedjs/pagedjs-cli.git"
   },
   "type": "module",
   "main": "./src/index.js",
@@ -19,35 +19,25 @@
   "scripts": {
     "start": "./src/cli.js",
     "build": "rollup -c",
-    "lint": "eslint src",
-    "test": "npm run lint",
-    "prepare": "npm run build"
+    "lint": "eslint src test",
+    "test": "npm run lint && npm run build && node --test test/*.test.js",
+    "prepack": "npm run build"
   },
   "dependencies": {
     "commander": "^11.1.0",
-    "express": "^4.18.2",
-    "html-entities": "^2.4.0",
-    "katex": "^0.16.9",
-    "lodash": "^4.17.21",
-    "mathjax": "^3.2.2",
-    "node-fetch": "^3.3.2",
-    "ora": "^8.0.1",
-    "pagedjs": "^0.4.3",
-    "pdf-lib": "1.17.1",
-    "puppeteer": "^21.9.0",
-    "replace-ext": "^2.0.0"
+    "playwright": "1.66.0"
   },
   "devDependencies": {
-    "@rollup/plugin-commonjs": "^25.0.7",
-    "@rollup/plugin-json": "^6.1.0",
     "@rollup/plugin-node-resolve": "^15.2.3",
     "eslint": "^8.56.0",
-    "rollup": "^4.9.6",
-    "rollup-plugin-license": "^3.2.0",
-    "rollup-plugin-serve": "^2.0.2"
+    "pdfjs-dist": "^5.7.284",
+    "rollup": "^4.9.6"
   },
   "files": [
     "dist",
     "src"
-  ]
+  ],
+  "engines": {
+    "node": ">=20.19.0"
+  }
 }
